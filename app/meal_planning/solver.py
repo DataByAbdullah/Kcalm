@@ -262,6 +262,10 @@ def solve_daily_plan(solver_input: DailyPlanSolverInput) -> DailyPlanSolverResul
     # Stage A needs only the choices and hard constraints. Nutrition deviation
     # variables belong to optimization and can make satisfaction presolve costly.
     hard_model = model.Clone()
+    hint_feasibility_choices(
+        hard_model, variables, options, solver_input.meal_slots,
+        scale_amount(solver_input.targets.calories) - locked_totals_scaled[CALORIES_CODE],
+    )
 
     objective_terms = []
     hint_terms = []
@@ -424,6 +428,41 @@ def bounded_solver(time_limit_seconds: float) -> cp_model.CpSolver:
     return solver
 
 
+def hint_feasibility_choices(
+    model: cp_model.CpModel,
+    variables: list[cp_model.IntVar],
+    options: list[CandidateOption],
+    meal_slots: list[MealSlot],
+    remaining_calories: int,
+) -> None:
+    """Suggest a complete starting assignment; CP-SAT must verify it.
+
+    Greedy choices can miss a valid combination. This is only a hint: the full
+    constraint model and search space remain available when the hint fails.
+    """
+    required_slots = [index for index, slot in enumerate(meal_slots) if slot.required]
+    if not required_slots:
+        return
+    selected: set[int] = set()
+    used_recipes: set[UUID] = set()
+    for position, slot_index in enumerate(required_slots):
+        eligible = [
+            index for index, option in enumerate(options)
+            if option.slot_index == slot_index and option.candidate.recipe_id not in used_recipes
+        ]
+        if not eligible:
+            return
+        slots_left = len(required_slots) - position
+        index = min(eligible, key=lambda index: abs(
+            options[index].nutrition_scaled[CALORIES_CODE] * slots_left - remaining_calories
+        ))
+        selected.add(index)
+        used_recipes.add(options[index].candidate.recipe_id)
+        remaining_calories -= options[index].nutrition_scaled[CALORIES_CODE]
+    for index, variable in enumerate(variables):
+        model.AddHint(variable, int(index in selected))
+
+
 def solve_feasibility_then_optimize(
     model: cp_model.CpModel,
     hard_model: cp_model.CpModel,
@@ -453,6 +492,12 @@ def solve_feasibility_then_optimize(
         if remaining <= 0:
             continue
         solver = bounded_solver(remaining)
+        if len(feasibility_model.Proto().solution_hint.vars):
+            # Check the complete hint before spending the short feasibility
+            # budget on presolve. CP-SAT still verifies every constraint and can
+            # repair or replace an invalid hint. Unhinted solves and nutrition
+            # optimization retain their default settings.
+            solver.parameters.cp_model_presolve = False
         status = map_cp_solver_status(solver.Solve(feasibility_model))
         if status in {SolverStatus.OPTIMAL, SolverStatus.FEASIBLE}:
             values = [0] * len(model.Proto().variables)
