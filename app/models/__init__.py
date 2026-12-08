@@ -15,6 +15,7 @@ from app.models.base import TimestampMixin, TimestampedUUIDBase, UUIDPrimaryKeyM
 from app.models.adaptation import MealPlanAdaptationSnapshot
 from app.models.food import Food, FoodNutrient, FoodServing
 from app.models.grocery import GroceryList, GroceryListItem
+from app.models.kitchen import KitchenGroceryTransfer, KitchenItem
 from app.models.meal_log import MealLog, MealLogNutrientSnapshot
 from app.models.meal_plan import (
     MealPlan,
@@ -67,6 +68,8 @@ __all__ = [
     "FoodServing",
     "GroceryList",
     "GroceryListItem",
+    "KitchenItem",
+    "KitchenGroceryTransfer",
     "MealLog",
     "MealLogNutrientSnapshot",
     "MealPlan",

@@ -2,7 +2,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from uuid import UUID
 
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.enums import GroceryCategory, GroceryListStatus, WeeklyMealPlanStatus
@@ -18,6 +19,7 @@ from app.models.meal_plan import (
 from app.models.user import User
 from app.schemas.grocery import GroceryListItemCreateRequest, GroceryListItemUpdateRequest
 from app.services.weekly_plan_service import weekly_plan_not_found_error
+from app.services.inventory_transaction import inventory_write
 
 
 GROCERY_UNIT_GRAMS = "g"
@@ -196,44 +198,24 @@ def get_weekly_grocery_preview(
 
 
 def create_grocery_list_from_weekly_plan(
-    db: Session,
-    user: User,
-    weekly_plan_id: UUID,
+    db: Session, user: User, weekly_plan_id: UUID,
 ) -> GroceryList:
-    preview = get_weekly_grocery_preview(db=db, user=user, weekly_plan_id=weekly_plan_id)
-    if preview.weekly_plan.status == WeeklyMealPlanStatus.ARCHIVED.value:
-        raise grocery_weekly_plan_archived_error(weekly_plan_id)
-    ensure_no_active_grocery_list_for_weekly_plan(
-        db=db,
-        user_id=user.id,
-        weekly_plan_id=weekly_plan_id,
-    )
-
-    grocery_list = GroceryList(
-        user_id=user.id,
-        weekly_plan_id=weekly_plan_id,
-        status=GroceryListStatus.ACTIVE.value,
-    )
-    try:
+    with inventory_write(db, user.id, resource="grocery"):
+        preview = get_weekly_grocery_preview(db=db, user=user, weekly_plan_id=weekly_plan_id)
+        if preview.weekly_plan.status == WeeklyMealPlanStatus.ARCHIVED.value:
+            raise grocery_weekly_plan_archived_error(weekly_plan_id)
+        ensure_no_active_grocery_list_for_weekly_plan(db, user.id, weekly_plan_id)
+        grocery_list = GroceryList(user_id=user.id, weekly_plan_id=weekly_plan_id,
+                                   status=GroceryListStatus.ACTIVE.value)
         db.add(grocery_list)
-        db.flush()
-        persist_automatic_grocery_items(
-            db=db,
-            grocery_list=grocery_list,
-            preview_items=preview.items,
-        )
-        db.commit()
-        db.expire_all()
-    except IntegrityError as exc:
-        db.rollback()
-        raise grocery_list_already_exists_error(weekly_plan_id) from exc
-    except SQLAlchemyError as exc:
-        db.rollback()
-        raise grocery_list_save_failed_error() from exc
-    except Exception:
-        db.rollback()
-        raise
-
+        try:
+            db.flush()
+        except IntegrityError as exc:
+            if getattr(getattr(exc.orig, "diag", None), "constraint_name", None) == "uq_grocery_lists_weekly_plan_id_active":
+                raise grocery_list_already_exists_error(weekly_plan_id) from None
+            raise
+        persist_automatic_grocery_items(db, grocery_list, preview.items)
+    db.expire_all()
     return get_grocery_list_detail(db=db, user=user, grocery_list_id=grocery_list.id)
 
 
@@ -320,134 +302,84 @@ def list_grocery_lists(
     return grocery_lists, total
 
 
-def archive_grocery_list(
-    db: Session,
-    user: User,
-    grocery_list_id: UUID,
-) -> None:
-    grocery_list = get_grocery_list_detail(db=db, user=user, grocery_list_id=grocery_list_id)
-    if grocery_list.status != GroceryListStatus.ARCHIVED.value:
+def get_grocery_list_for_update(db: Session, user_id: UUID, grocery_list_id: UUID) -> GroceryList:
+    """Call only after the per-user inventory lock, before any item lock."""
+    grocery_list = db.scalar(select(GroceryList).where(
+        GroceryList.id == grocery_list_id, GroceryList.user_id == user_id,
+    ).with_for_update().execution_options(populate_existing=True))
+    if grocery_list is None:
+        raise grocery_list_not_found_error()
+    return grocery_list
+
+
+def archive_grocery_list(db: Session, user: User, grocery_list_id: UUID) -> None:
+    with inventory_write(db, user.id, resource="grocery"):
+        grocery_list = get_grocery_list_for_update(db, user.id, grocery_list_id)
         grocery_list.status = GroceryListStatus.ARCHIVED.value
-        db.commit()
 
 
 def update_grocery_list_item(
-    db: Session,
-    user: User,
-    grocery_list_id: UUID,
-    item_id: UUID,
+    db: Session, user: User, grocery_list_id: UUID, item_id: UUID,
     payload: GroceryListItemUpdateRequest,
 ) -> GroceryList:
-    grocery_list = get_grocery_list_detail(db=db, user=user, grocery_list_id=grocery_list_id)
-    ensure_grocery_list_modifiable(grocery_list)
-    item = grocery_list_item_for_update(grocery_list=grocery_list, item_id=item_id)
-
-    if payload.checked is not None:
-        item.checked = payload.checked
-    if payload.quantity is not None:
-        item.quantity = payload.quantity
-    if payload.unit is not None:
-        item.unit = payload.unit
-    if payload.quantity is not None or payload.unit is not None:
-        item.quantity_grams = quantity_grams_for_unit(item.quantity, item.unit)
-    if payload.category is not None:
-        item.category = payload.category.value
-
-    try:
-        db.commit()
-        db.expire_all()
-    except SQLAlchemyError as exc:
-        db.rollback()
-        raise grocery_list_save_failed_error() from exc
-
+    with inventory_write(db, user.id, resource="grocery"):
+        grocery_list = get_grocery_list_for_update(db, user.id, grocery_list_id)
+        ensure_grocery_list_modifiable(grocery_list)
+        item = grocery_list_item_for_update(db, grocery_list, item_id)
+        if payload.checked is not None:
+            item.checked = payload.checked
+        if payload.quantity is not None:
+            item.quantity = payload.quantity
+        if payload.unit is not None:
+            item.unit = payload.unit
+        if payload.quantity is not None or payload.unit is not None:
+            item.quantity_grams = quantity_grams_for_unit(item.quantity, item.unit)
+        if payload.category is not None:
+            item.category = payload.category.value
+    db.expire_all()
     return get_grocery_list_detail(db=db, user=user, grocery_list_id=grocery_list_id)
 
 
 def add_manual_grocery_list_item(
-    db: Session,
-    user: User,
-    grocery_list_id: UUID,
-    payload: GroceryListItemCreateRequest,
+    db: Session, user: User, grocery_list_id: UUID, payload: GroceryListItemCreateRequest,
 ) -> GroceryList:
-    grocery_list = get_grocery_list_detail(db=db, user=user, grocery_list_id=grocery_list_id)
-    ensure_grocery_list_modifiable(grocery_list)
-    item = GroceryListItem(
-        grocery_list_id=grocery_list.id,
-        food_id=None,
-        food_name_snapshot=payload.name,
-        quantity=payload.quantity,
-        unit=payload.unit,
-        quantity_grams=quantity_grams_for_unit(payload.quantity, payload.unit),
-        category=payload.category.value,
-        checked=False,
-        manually_added=True,
-    )
-    try:
-        db.add(item)
-        db.commit()
-        db.expire_all()
-    except SQLAlchemyError as exc:
-        db.rollback()
-        raise grocery_list_save_failed_error() from exc
-
+    with inventory_write(db, user.id, resource="grocery"):
+        grocery_list = get_grocery_list_for_update(db, user.id, grocery_list_id)
+        ensure_grocery_list_modifiable(grocery_list)
+        db.add(GroceryListItem(
+            grocery_list_id=grocery_list.id, food_id=None, food_name_snapshot=payload.name,
+            quantity=payload.quantity, unit=payload.unit,
+            quantity_grams=quantity_grams_for_unit(payload.quantity, payload.unit),
+            category=payload.category.value, checked=False, manually_added=True,
+        ))
+    db.expire_all()
     return get_grocery_list_detail(db=db, user=user, grocery_list_id=grocery_list_id)
 
 
-def remove_grocery_list_item(
-    db: Session,
-    user: User,
-    grocery_list_id: UUID,
-    item_id: UUID,
-) -> None:
-    grocery_list = get_grocery_list_detail(db=db, user=user, grocery_list_id=grocery_list_id)
-    ensure_grocery_list_modifiable(grocery_list)
-    item = grocery_list_item_for_update(grocery_list=grocery_list, item_id=item_id)
-    try:
-        db.delete(item)
-        db.commit()
-    except SQLAlchemyError as exc:
-        db.rollback()
-        raise grocery_list_save_failed_error() from exc
+def remove_grocery_list_item(db: Session, user: User, grocery_list_id: UUID, item_id: UUID) -> None:
+    with inventory_write(db, user.id, resource="grocery"):
+        grocery_list = get_grocery_list_for_update(db, user.id, grocery_list_id)
+        ensure_grocery_list_modifiable(grocery_list)
+        db.delete(grocery_list_item_for_update(db, grocery_list, item_id))
 
 
-def regenerate_grocery_list(
-    db: Session,
-    user: User,
-    grocery_list_id: UUID,
-) -> GroceryList:
-    grocery_list = get_grocery_list_detail(db=db, user=user, grocery_list_id=grocery_list_id)
-    ensure_grocery_list_modifiable(grocery_list)
-    preview = get_weekly_grocery_preview(
-        db=db,
-        user=user,
-        weekly_plan_id=grocery_list.weekly_plan_id,
-    )
-    checked_by_food_id = {
-        item.food_id: item.checked
-        for item in grocery_list.items
-        if item.food_id is not None and not item.manually_added
-    }
-    try:
-        for item in list(grocery_list.items):
+def regenerate_grocery_list(db: Session, user: User, grocery_list_id: UUID) -> GroceryList:
+    with inventory_write(db, user.id, resource="grocery"):
+        grocery_list = get_grocery_list_for_update(db, user.id, grocery_list_id)
+        ensure_grocery_list_modifiable(grocery_list)
+        items = db.scalars(select(GroceryListItem).where(
+            GroceryListItem.grocery_list_id == grocery_list.id,
+        ).order_by(GroceryListItem.id).with_for_update().execution_options(populate_existing=True)).all()
+        preview = get_weekly_grocery_preview(db=db, user=user, weekly_plan_id=grocery_list.weekly_plan_id)
+        checked_by_food_id = {item.food_id: item.checked for item in items
+                              if item.food_id is not None and not item.manually_added}
+        for item in items:
             if not item.manually_added:
                 db.delete(item)
         db.flush()
-        persist_automatic_grocery_items(
-            db=db,
-            grocery_list=grocery_list,
-            preview_items=preview.items,
-            checked_by_food_id=checked_by_food_id,
-        )
+        persist_automatic_grocery_items(db, grocery_list, preview.items, checked_by_food_id)
         grocery_list.generated_at = datetime.now(timezone.utc)
-        db.commit()
-        db.expire_all()
-    except SQLAlchemyError as exc:
-        db.rollback()
-        raise grocery_list_save_failed_error() from exc
-    except Exception:
-        db.rollback()
-        raise
-
+    db.expire_all()
     return get_grocery_list_detail(db=db, user=user, grocery_list_id=grocery_list_id)
 
 
@@ -456,11 +388,10 @@ def ensure_grocery_list_modifiable(grocery_list: GroceryList) -> None:
         raise grocery_list_archived_error()
 
 
-def grocery_list_item_for_update(
-    grocery_list: GroceryList,
-    item_id: UUID,
-) -> GroceryListItem:
-    for item in grocery_list.items:
-        if item.id == item_id:
-            return item
-    raise grocery_list_item_not_found_error()
+def grocery_list_item_for_update(db: Session, grocery_list: GroceryList, item_id: UUID) -> GroceryListItem:
+    item = db.scalar(select(GroceryListItem).where(
+        GroceryListItem.id == item_id, GroceryListItem.grocery_list_id == grocery_list.id,
+    ).with_for_update().execution_options(populate_existing=True))
+    if item is None:
+        raise grocery_list_item_not_found_error()
+    return item

@@ -11,8 +11,10 @@ def test_deployed_migration_names_and_new_revision_chain_are_preserved():
     config = Config(str(root / "alembic.ini"))
     config.set_main_option("script_location", str(root / "alembic"))
     scripts = ScriptDirectory.from_config(config)
-    assert scripts.get_heads() == ["20261120_0025"]
+    assert scripts.get_heads() == ["20261207_0027"]
     for revision, filename, parent in [
+        ("20261207_0027", "20261207_0027_kitchen_transfer_snapshots.py", "20261207_0026"),
+        ("20261207_0026", "20261207_0026_kitchen_inventory.py", "20261120_0025"),
         ("20261026_0019", "20261026_0019_pre_workout_meal_type.py", "20261021_0018"),
         ("20261028_0020", "20261028_0020_daily_metrics.py", "20261026_0019"),
         ("20261103_0021", "20261103_0021_admin_and_rate_limits.py", "20261028_0020"),

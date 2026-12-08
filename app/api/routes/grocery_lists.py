@@ -8,6 +8,8 @@ from app.core.enums import GroceryCategory, GroceryListStatus
 from app.core.security import get_current_user
 from app.models.grocery import GroceryList, GroceryListItem
 from app.models.user import User
+from app.schemas.kitchen_transfer import KitchenTransferListResponse, KitchenTransferRequest, KitchenTransferResponse
+from app.services.kitchen_transfer_service import list_kitchen_transfers, transfer_grocery_item
 from app.schemas.grocery import (
     GroceryListItemCreateRequest,
     GroceryListItemResponse,
@@ -27,7 +29,33 @@ from app.services.grocery_service import (
 )
 
 
-router = APIRouter()
+def _no_store(response: Response) -> None:
+    response.headers["Cache-Control"] = "no-store"
+
+
+router = APIRouter(dependencies=[Depends(_no_store)])
+
+
+@router.put("/{grocery_list_id}/items/{item_id}/kitchen-transfer", response_model=KitchenTransferResponse)
+def transfer_purchased_grocery_item(
+    grocery_list_id: UUID, item_id: UUID, response: Response,
+    payload: KitchenTransferRequest | None = None,
+    current_user: User = Depends(get_current_user), db: Session = Depends(get_db),
+) -> KitchenTransferResponse:
+    result = transfer_grocery_item(db, current_user, grocery_list_id, item_id, payload or KitchenTransferRequest())
+    response.headers["Cache-Control"] = "no-store"
+    return result
+
+
+@router.get("/{grocery_list_id}/kitchen-transfers", response_model=KitchenTransferListResponse)
+def read_grocery_kitchen_transfers(
+    grocery_list_id: UUID, response: Response,
+    limit: int = Query(default=20, ge=1, le=100), offset: int = Query(default=0, ge=0, le=10000),
+    current_user: User = Depends(get_current_user), db: Session = Depends(get_db),
+) -> KitchenTransferListResponse:
+    result = list_kitchen_transfers(db, current_user, grocery_list_id, limit=limit, offset=offset)
+    response.headers["Cache-Control"] = "no-store"
+    return result
 
 
 def grocery_item_to_response(item: GroceryListItem) -> GroceryListItemResponse:
@@ -169,7 +197,7 @@ def delete_grocery_item(
         grocery_list_id=grocery_list_id,
         item_id=item_id,
     )
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+    return Response(status_code=status.HTTP_204_NO_CONTENT, headers={"Cache-Control": "no-store"})
 
 
 @router.delete("/{grocery_list_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -179,4 +207,4 @@ def delete_grocery_list(
     db: Session = Depends(get_db),
 ) -> Response:
     archive_grocery_list(db=db, user=current_user, grocery_list_id=grocery_list_id)
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+    return Response(status_code=status.HTTP_204_NO_CONTENT, headers={"Cache-Control": "no-store"})

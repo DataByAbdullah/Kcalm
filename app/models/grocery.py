@@ -9,6 +9,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     String,
+    UniqueConstraint,
     func,
     text,
 )
@@ -21,6 +22,7 @@ from app.models.base import TimestampedUUIDBase
 class GroceryList(TimestampedUUIDBase):
     __tablename__ = "grocery_lists"
     __table_args__ = (
+        UniqueConstraint("id", "user_id", name="uq_grocery_lists_id_user"),
         CheckConstraint(
             "status in ('active', 'archived')",
             name="ck_grocery_lists_status_valid",

@@ -15,7 +15,7 @@ EXPORT_ROOTS = (
     "user_profiles", "user_allergies", "user_dietary_restrictions", "user_preferred_foods",
     "user_disliked_foods", "user_equipment", "weight_logs", "step_logs", "daily_metrics", "habits",
     "notifications", "meal_plans", "weekly_meal_plans", "grocery_lists", "meal_logs",
-    "extra_food_logs", "recipe_execution_sessions",
+    "extra_food_logs", "recipe_execution_sessions", "kitchen_items", "kitchen_grocery_transfers",
 )
 EXPORT_CHILDREN = (
     ("habit_completions", "habit_id", "habits"),
